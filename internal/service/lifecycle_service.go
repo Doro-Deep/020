@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -20,6 +21,9 @@ type LifecycleService struct {
 	storageCfg  *config.StorageConfig
 	cron        *cron.Cron
 	storageSvc  *StorageService
+
+	// 清理任务锁，防止并发执行
+	cleanupLock sync.Mutex
 }
 
 // NewLifecycleService 创建生命周期管理服务实例
@@ -70,7 +74,17 @@ func (s *LifecycleService) Stop() {
 }
 
 // Cleanup 执行清理任务
+// 使用互斥锁防止并发执行
 func (s *LifecycleService) Cleanup() {
+	// 尝试获取锁，如果获取失败说明另一个清理任务正在执行
+	if !s.cleanupLock.TryLock() {
+		log.Println("Cleanup task is already running, skipping this execution")
+		return
+	}
+	defer s.cleanupLock.Unlock()
+
+	log.Println("Starting cleanup process...")
+
 	// 1. 清理过期文件
 	s.cleanupExpiredFiles()
 
@@ -82,6 +96,8 @@ func (s *LifecycleService) Cleanup() {
 
 	// 4. 清理孤立的分片文件
 	s.cleanupOrphanedChunks()
+
+	log.Println("Cleanup process completed")
 }
 
 // cleanupExpiredFiles 清理过期文件
@@ -97,39 +113,63 @@ func (s *LifecycleService) cleanupExpiredFiles() {
 	}
 
 	if len(expiredFiles) == 0 {
+		log.Println("No expired files to clean")
 		return
 	}
 
 	cleanedCount := 0
 	for _, file := range expiredFiles {
-		// 减少引用计数
-		var newRefCount int
-		if err := s.db.Model(&file).Update("reference_count", gorm.Expr("reference_count - 1")).Error; err != nil {
-			log.Printf("Failed to update reference count for file %s: %v", file.FileUUID, err)
-			continue
-		}
-
-		s.db.Model(&file).Select("reference_count").Scan(&newRefCount)
-
-		if newRefCount <= 0 {
-			// 删除文件记录
-			if err := s.db.Delete(&file).Error; err != nil {
-				log.Printf("Failed to delete file record %s: %v", file.FileUUID, err)
-				continue
+		// 使用事务确保操作原子性
+		err := s.db.Transaction(func(tx *gorm.DB) error {
+			// 1. 先减少引用计数并获取最新值
+			result := tx.Model(&file).Update("reference_count", gorm.Expr("reference_count - 1"))
+			if result.Error != nil {
+				return result.Error
 			}
 
-			// 删除物理文件
-			if _, err := os.Stat(file.StoragePath); err == nil {
-				if err := os.Remove(file.StoragePath); err != nil {
-					log.Printf("Failed to delete physical file %s: %v", file.StoragePath, err)
+			// 2. 重新查询获取更新后的引用计数
+			var updatedFile model.File
+			if err := tx.Select("reference_count", "status").First(&updatedFile, file.ID).Error; err != nil {
+				return err
+			}
+
+			// 3. 如果引用计数 <= 0，执行删除操作
+			if updatedFile.ReferenceCount <= 0 {
+				// 先更新状态为已过期（标记删除）
+				if err := tx.Model(&updatedFile).Update("status", model.StatusExpired).Error; err != nil {
+					log.Printf("Warning: failed to update file status: %v", err)
 				}
+
+				// 删除文件记录（软删除，因为有DeletedAt字段）
+				if err := tx.Delete(&file).Error; err != nil {
+					return err
+				}
+
+				// 删除物理文件
+				if _, err := os.Stat(file.StoragePath); err == nil {
+					if err := os.Remove(file.StoragePath); err != nil {
+						log.Printf("Warning: failed to delete physical file %s: %v", file.StoragePath, err)
+					}
+				}
+
+				// 清理分片目录（如果存在）
+				chunkDir := filepath.Join(s.storageCfg.ChunkPath, file.FileUUID)
+				if _, err := os.Stat(chunkDir); err == nil {
+					os.RemoveAll(chunkDir)
+				}
+
+				cleanedCount++
+				log.Printf("Expired file cleaned: fileUUID=%s, originalName=%s", file.FileUUID, file.OriginalName)
+			} else {
+				log.Printf("File reference decreased: fileUUID=%s, remaining references=%d", file.FileUUID, updatedFile.ReferenceCount)
 			}
 
-			// 更新状态为已过期
-			s.db.Model(&model.File{}).Where("id = ?", file.ID).Update("status", model.StatusExpired)
+			return nil
+		})
 
-			cleanedCount++
-			log.Printf("Expired file cleaned: fileUUID=%s, originalName=%s", file.FileUUID, file.OriginalName)
+		if err != nil {
+			log.Printf("Failed to clean file %s: %v", file.FileUUID, err)
+			continue
 		}
 	}
 
@@ -194,43 +234,82 @@ func (s *LifecycleService) cleanupExpiredUploadSessions() {
 	}
 
 	if len(expiredSessions) == 0 {
+		log.Println("No expired sessions to clean")
 		return
 	}
 
 	cleanedCount := 0
 	for _, session := range expiredSessions {
-		// 检查相关文件
-		var file model.File
-		if err := s.db.First(&file, session.FileID).Error; err != nil {
-			// 文件不存在，直接删除会话
-			s.db.Delete(&session)
+		// 使用事务
+		err := s.db.Transaction(func(tx *gorm.DB) error {
+			// 检查相关文件
+			var file model.File
+			if err := tx.First(&file, session.FileID).Error; err != nil {
+				// 文件不存在，直接删除会话
+				if err := tx.Delete(&session).Error; err != nil {
+					return err
+				}
+				cleanedCount++
+				return nil
+			}
+
+			// 如果文件还在上传中，检查是否有其他活跃会话
+			if file.Status == model.StatusUploading {
+				var activeSessions int64
+				if err := tx.Model(&model.UploadSession{}).
+					Where("file_id = ? AND id != ? AND expire_at > ?", file.ID, session.ID, now).
+					Count(&activeSessions).Error; err != nil {
+					log.Printf("Warning: failed to count active sessions: %v", err)
+				}
+
+				if activeSessions == 0 {
+					// 没有其他活跃会话，删除文件
+					// 先检查 storageSvc 是否可用
+					if s.storageSvc != nil {
+						if err := s.storageSvc.DeleteFile(file.FileUUID, file.OwnerID, true); err != nil {
+							log.Printf("Warning: failed to delete incomplete file %s: %v", file.FileUUID, err)
+						} else {
+							log.Printf("Incomplete upload cleaned: fileUUID=%s", file.FileUUID)
+						}
+					} else {
+						// storageSvc 不可用，手动清理
+						log.Printf("Warning: storageSvc is nil, performing manual cleanup for file %s", file.FileUUID)
+
+						// 删除分片目录
+						chunkDir := filepath.Join(s.storageCfg.ChunkPath, file.FileUUID)
+						if _, err := os.Stat(chunkDir); err == nil {
+							os.RemoveAll(chunkDir)
+						}
+
+						// 更新文件状态为失败
+						tx.Model(&file).Update("status", model.StatusFailed)
+					}
+				}
+			}
+
+			// 删除会话
+			if err := tx.Delete(&session).Error; err != nil {
+				return err
+			}
+
 			cleanedCount++
+			return nil
+		})
+
+		if err != nil {
+			log.Printf("Failed to clean session %s: %v", session.SessionID, err)
 			continue
 		}
-
-		// 如果文件还在上传中，检查是否有其他活跃会话
-		if file.Status == model.StatusUploading {
-			var activeSessions int64
-			s.db.Model(&model.UploadSession{}).
-				Where("file_id = ? AND id != ? AND expire_at > ?", file.ID, session.ID, now).
-				Count(&activeSessions)
-
-			if activeSessions == 0 {
-				// 没有其他活跃会话，删除文件
-				s.storageSvc.DeleteFile(file.FileUUID, file.OwnerID, true)
-				log.Printf("Incomplete upload cleaned: fileUUID=%s", file.FileUUID)
-			}
-		}
-
-		// 删除会话
-		s.db.Delete(&session)
-		cleanedCount++
 	}
 
 	log.Printf("Expired sessions cleanup completed: %d sessions cleaned", cleanedCount)
 }
 
 // cleanupOrphanedChunks 清理孤立的分片文件
+// 孤立分片定义：
+// 1. 文件已不存在于数据库
+// 2. 文件存在但状态不是 uploading（已完成或已失败）
+// 3. 文件状态是 uploading 但没有活跃的上传会话
 func (s *LifecycleService) cleanupOrphanedChunks() {
 	chunkPath := s.storageCfg.ChunkPath
 	if chunkPath == "" {
@@ -244,6 +323,7 @@ func (s *LifecycleService) cleanupOrphanedChunks() {
 
 	// 计算过期时间（分片过期时间）
 	cutoffTime := time.Now().Add(-s.config.ChunkExpire)
+	now := time.Now()
 
 	cleanedCount := 0
 	// 遍历分片目录下的子目录（每个文件的分片目录）
@@ -267,19 +347,60 @@ func (s *LifecycleService) cleanupOrphanedChunks() {
 			continue
 		}
 
-		// 检查数据库中是否存在这个文件的上传记录
-		var file model.File
-		err = s.db.Where("file_uuid = ? AND status = ?", fileUUID, model.StatusUploading).First(&file).Error
+		// 检查是否应该清理
+		shouldClean := false
 
-		// 如果文件不存在或已完成上传，且目录已过期，则清理
-		if err == gorm.ErrRecordNotFound || file.Status != model.StatusUploading {
+		// 1. 检查数据库中是否存在这个文件的记录
+		var file model.File
+		err = s.db.Where("file_uuid = ?", fileUUID).First(&file).Error
+
+		if err == gorm.ErrRecordNotFound {
+			// 文件不存在于数据库，检查目录是否过期
 			if info.ModTime().Before(cutoffTime) {
-				if err := os.RemoveAll(dirPath); err != nil {
-					log.Printf("Failed to remove orphaned chunk directory %s: %v", dirPath, err)
-				} else {
-					cleanedCount++
-					log.Printf("Orphaned chunk directory cleaned: %s", dirPath)
+				shouldClean = true
+				log.Printf("Orphaned chunk dir found (file not in DB): fileUUID=%s", fileUUID)
+			}
+		} else if err == nil {
+			// 文件存在，检查状态
+			if file.Status != model.StatusUploading {
+				// 文件状态不是 uploading（已完成或已失败），可以清理
+				if info.ModTime().Before(cutoffTime) {
+					shouldClean = true
+					log.Printf("Orphaned chunk dir found (file not uploading): fileUUID=%s, status=%s", fileUUID, file.Status)
 				}
+			} else {
+				// 文件状态是 uploading，需要检查是否有活跃的上传会话
+				var activeSessions int64
+				if err := s.db.Model(&model.UploadSession{}).
+					Where("file_id = ? AND expire_at > ?", file.ID, now).
+					Count(&activeSessions).Error; err != nil {
+					log.Printf("Warning: failed to count active sessions for file %s: %v", fileUUID, err)
+				}
+
+				if activeSessions == 0 {
+					// 没有活跃会话，检查目录是否过期
+					if info.ModTime().Before(cutoffTime) {
+						shouldClean = true
+						log.Printf("Orphaned chunk dir found (no active sessions): fileUUID=%s", fileUUID)
+					}
+				} else {
+					// 有活跃会话，不清理
+					log.Printf("Chunk dir has active sessions, skipping: fileUUID=%s, activeSessions=%d", fileUUID, activeSessions)
+				}
+			}
+		} else {
+			// 其他数据库错误，跳过
+			log.Printf("Warning: failed to query file %s: %v", fileUUID, err)
+			continue
+		}
+
+		// 执行清理
+		if shouldClean {
+			if err := os.RemoveAll(dirPath); err != nil {
+				log.Printf("Failed to remove orphaned chunk directory %s: %v", dirPath, err)
+			} else {
+				cleanedCount++
+				log.Printf("Orphaned chunk directory cleaned: %s", dirPath)
 			}
 		}
 	}
@@ -318,4 +439,14 @@ func (s *LifecycleService) GetExpiringFiles(hours int) ([]model.File, error) {
 		Find(&files).Error
 
 	return files, err
+}
+
+// IsCleaning 检查是否正在执行清理任务
+func (s *LifecycleService) IsCleaning() bool {
+	// 尝试获取锁来判断是否正在清理
+	if s.cleanupLock.TryLock() {
+		s.cleanupLock.Unlock()
+		return false
+	}
+	return true
 }
